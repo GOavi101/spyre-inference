@@ -580,8 +580,11 @@ layer call, in staging buffers that every layer shares. Short requests run on th
 decoder's batched decode kernel (`ops/batched_decode.py`), unchanged.
 
 A pooling step runs on a *body* of `R` rows, one of `compile_sizes` (`encoder_bodies`).
-The platform sets them from `encoder_body_budgets`: one 2048-row body for a model that
-fits, one per power of two up to `max_model_len` past that. The runner lays the step's
+The platform sets them from `encoder_body_budgets`: 256, 512 and 1024 rows, then one
+2048-row body for a model that fits, one per power of two up to `max_model_len` past that.
+Every linear and the FFN run on all of a body's rows, so the runner pads a step to the
+smallest body that holds its requests' tiles (`SpyreBucketManager.set_step`, from the
+scheduled lengths, since vLLM's `dispatch` gets only the token count). The runner lays the step's
 requests out as `EncoderRows`: each starts on a 64-row tile boundary, so request `i` holds
 rows `starts[i] : starts[i] + len[i]`, and the rows after the last request are padding.
 `input_ids`, positions and token types are expanded onto those rows on the host
@@ -631,7 +634,7 @@ fields it replaces every step.
 to run there rather than in `forward`: its H2D conversions would become graph nodes inside
 a traced region. Upstream's scheduler counts tokens, which tile-aligned rows exceed, so
 `TorchSpyreScheduler` admits waiting requests only as far as they fit, rounded up to
-whole tiles, in the body their token count pads to. A causal encoder layer (CLIP's text
+whole tiles, in the largest body. A causal encoder layer (CLIP's text
 tower) masks within each request's own pages. `install_encoder` refuses a layer whose head
 size is not whole sticks or whose query heads do not divide over its KV heads; pooling
 models such as granite-30m and MiniLM pad their 32-wide heads to 64 before construction.
@@ -644,10 +647,12 @@ row index is host-built and converted.
 Each body is one block graph, a block-slot kernel for short requests and, on a model whose
 requests can pass eight pages, one for a long request's calls, each over its declared trip
 range. An inline body adds a block graph with the short-request kernel inside, and one for
-one-tile steps. With `max_model_len=512`, `max_num_seqs=32` and a 2048-token budget, that is
-two block graphs and no kernel of its own, since no request is long. At 8K context there are
-three bodies (2048, 4096 and 8192 rows), each with a block graph and two attention kernels.
-The 2048-row body adds its two inline block graphs.
+one-tile steps. With `max_model_len=512`, `max_num_seqs=32` and a 2048-token budget there
+are four bodies (256 to 2048 rows), each with two block graphs and no kernel of its own,
+since no request is long. At 8K context there are six bodies (256 to 8192 rows). The 256-
+and 512-row bodies hold no long request, so they have only their two block graphs. The
+larger ones each have a block graph and two attention kernels, and the 1024- and 2048-row
+bodies add their two inline block graphs.
 
 Warmup runs one dummy per body. `EncoderOnlyModelState.forced_plan` plans each with a short
 request at its most pages and, where one fits, a long request, so both kernels compile. An

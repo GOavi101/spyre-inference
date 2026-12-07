@@ -105,6 +105,32 @@ def test_pooling_pads_every_count_to_the_budget_even_eager(enforce_eager: bool) 
 
 
 @pytest.mark.parametrize(
+    ("query_lens", "body"),
+    [
+        ([20], 256),
+        ([60] * 4, 256),
+        ([120] * 4, 512),
+        ([65] * 4, 512),
+        ([250] * 4, 1024),
+        ([500] * 4, 2048),
+        ([20] * 32, 2048),
+    ],
+)
+def test_pooling_pads_a_step_to_the_body_that_holds_its_tiles(query_lens, body) -> None:
+    """Every request starts on a 64-row tile, so the body follows the tile rows, not the
+    token count: four 65-token requests are 260 tokens but 512 rows."""
+    manager = _manager(_config([256, 512, 1024, 2048], runner_type="pooling"))
+    manager.set_step(query_lens)
+    assert manager.dispatch(len(query_lens), sum(query_lens), None, 0).num_tokens == body
+
+
+def test_decoder_steps_ignore_tile_rows() -> None:
+    manager = _manager(_config(_DECODER_SIZES))
+    manager.set_step([65] * 4)
+    assert manager.dispatch(4, 4, None, 0).num_tokens == 4
+
+
+@pytest.mark.parametrize(
     "config",
     [
         _config(_DECODER_SIZES, enforce_eager=True),

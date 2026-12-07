@@ -93,7 +93,7 @@ An unset `--max-num-seqs` comes from vLLM's own table of memory tiers per usage 
 on a Spyre card's 96 GiB rather than the host's RAM, capped at 32. That gives 32 for `LLM`
 and `vllm serve` alike. `--performance-mode throughput` doubles it, and any other entry point
 gets vLLM's own default of 128. A pooling model instead defaults to 32, one request per
-64-row tile of its 2048-row body (see below).
+64-row tile of its largest body, 2048 rows (see below).
 
 The cap keeps decode on the shared-slot kernels described below, which run every batch of up
 to 32 sequences (64 for most layer groups) in one kernel. Larger batches run per-bucket
@@ -127,15 +127,16 @@ A pooling step runs on a *body*, a fixed row count that its packed requests pad 
 request starts on a 64-row *tile* boundary of the body, so it takes its length rounded up
 to whole tiles, and the rows after the last request are padding.
 
-- **Bodies** (`compile_sizes`): one body when `--max-model-len` fits in 2048 rows. It is
+- **Bodies** (`compile_sizes`): 256, 512 and 1024 rows, then the token budget:
   `--max-num-batched-tokens` capped at 2048, and at what `--max-num-seqs` sequences of the
-  longest length could carry. A longer model gets one body per power of two from 2048 up
-  to `--max-model-len` (2048, 4096 and 8192 at 8K), and a step pads to the smallest that
-  holds its tokens. A user-set `compile_sizes` is kept, but every entry must be a whole
+  longest length could carry. A model longer than 2048 tokens gets one body per power of
+  two from 2048 up to `--max-model-len` (256 to 8192 at 8K). A step pads to the smallest
+  body that holds its requests' tiles, so a few short requests do not run every layer on
+  2048 rows. A user-set `compile_sizes` is kept, but every entry must be a whole
   number of tiles.
 - **Batch width**: `--max-num-seqs` defaults to 32 and is lowered to one request per tile
   of the largest body. The scheduler admits a step's requests only as far as they fit the
-  body on tile boundaries.
+  largest body on tile boundaries.
 - **Attention, block slots**: every request runs on the decoder's batched decode kernel.
   The layer cuts Q into 64-row query tiles and K/V into 64-row head-major pages, and a
   kernel call of at most 32 tiles walks each tile's own request, with the trip count

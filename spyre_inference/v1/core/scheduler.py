@@ -88,20 +88,18 @@ class TorchSpyreScheduler(Scheduler):
 
     def _schedule_on_tiles(self, *args, **kwargs) -> SchedulerOutput:
         """Admit the head of the waiting queue only as far as its requests, each rounded up to
-        whole tiles, fit the body their token count pads to.
+        whole tiles, fit the largest body.
 
         Upstream counts tokens, which a tile-aligned body exceeds by up to a tile less a row
-        per request, and the runner picks the body by tokens. The admission loop takes the
-        queue in this order, so capping how many it may admit bounds the rows; requests
-        already running hold no rows, since a pooling request is scheduled whole.
+        per request; the runner pads the step to the smallest body that holds its tiles. The
+        admission loop takes the queue in this order, so capping how many it may admit bounds
+        the rows; requests already running hold no rows, since a pooling request is scheduled
+        whole.
         """
-        tokens = rows = admit = 0
+        rows = admit = 0
         for request in self.waiting:
-            n = request.num_tokens - request.num_computed_tokens
-            tokens += n
-            rows += encoder_tile_rows([n])
-            body = next((b for b in self.encoder_bodies if b >= tokens), None)
-            if body is None or rows > body:
+            rows += encoder_tile_rows([request.num_tokens - request.num_computed_tokens])
+            if rows > self.encoder_bodies[-1]:
                 break
             admit += 1
         max_num_active_reqs = self.max_num_active_reqs

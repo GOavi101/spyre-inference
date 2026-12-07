@@ -23,6 +23,7 @@ which skips it, so warmup.plan() picks bucket sizes itself through bucket().
 Padding is therefore not gated on warmup having run.
 """
 
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 import torch
@@ -33,7 +34,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     ModelCudaGraphManager,
 )
 
-from spyre_inference.v1.worker.spyre_shape_bucketer import SpyreShapeBucketer
+from spyre_inference.v1.worker.spyre_shape_bucketer import SpyreShapeBucketer, encoder_tile_rows
 
 if TYPE_CHECKING:
     from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
@@ -57,6 +58,13 @@ class SpyreBucketManager(ModelCudaGraphManager):
             lora_capture_cases=lora_capture_cases,
         )
         self.shape_bucketer = SpyreShapeBucketer.for_config(vllm_config)
+        self._pooling = vllm_config.model_config.runner_type == "pooling"
+        # Set by the runner: vLLM's dispatch gets no per-request lengths for prefill.
+        self.step_tile_rows = 0
+
+    def set_step(self, query_lens: Iterable[int]) -> None:
+        if self._pooling:
+            self.step_tile_rows = encoder_tile_rows(query_lens)
 
     @classmethod
     def from_runner(cls, runner: "SpyreModelRunnerV2") -> "SpyreBucketManager":
@@ -87,7 +95,7 @@ class SpyreBucketManager(ModelCudaGraphManager):
             raise NotImplementedError("Spyre has no DBO microbatching")
         return BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.NONE,
-            num_tokens=self.bucket(num_tokens),
+            num_tokens=self.bucket(max(num_tokens, self.step_tile_rows) if num_tokens else 0),
             num_reqs=num_reqs,
             num_active_loras=self._resolve_effective_loras(num_active_loras),
         )

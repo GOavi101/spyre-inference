@@ -95,6 +95,11 @@ class SpyreModelRunnerV2(GPUModelRunner):
             tasks += tuple(SpyrePoolingRunner.get_supported_tasks(self.model))
         return tasks
 
+    def execute_model(self, scheduler_output: SchedulerOutput, *args: Any, **kwargs: Any):
+        if isinstance(self.cudagraph_manager, bucketing.SpyreBucketManager):
+            self.cudagraph_manager.set_step(scheduler_output.num_scheduled_tokens.values())
+        return super().execute_model(scheduler_output, *args, **kwargs)
+
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         # Upstream copies over self.kv_caches, which kv_cache.py leaves empty, so a
         # copy would be dropped and the request would read the shared block's tail.

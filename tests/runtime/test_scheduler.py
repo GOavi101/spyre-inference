@@ -575,3 +575,22 @@ def test_block_slot_cap_admits_only_what_fits_on_tile_boundaries():
 
     assert sorted(scheduled.values()) == [65, 65]
     assert scheduler.max_num_active_reqs == cap
+
+
+def test_block_slot_cap_counts_tiles_against_the_largest_body():
+    """A small body must not shrink the batch: 20-token requests take a tile each, so a
+    512-row largest body admits eight, though five already pass the 256-row body their
+    tokens pad to."""
+    scheduler = _scheduler(max_num_seqs=16)
+    scheduler.encoder_bodies = (256, 512)
+    for i in range(10):
+        scheduler.add_request(
+            Request(
+                request_id=f"r{i}",
+                prompt_token_ids=list(range(20)),
+                sampling_params=SamplingParams(max_tokens=1),
+                pooling_params=None,
+            )
+        )
+
+    assert len(scheduler.schedule().num_scheduled_tokens) == 8

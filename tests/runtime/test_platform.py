@@ -239,14 +239,13 @@ def _pooling_platform_config(*, max_model_len=512, max_num_seqs=32, max_num_batc
     return vllm_config
 
 
-def test_apply_config_gives_pooling_one_body_shape():
-    """The whole point of fixing the body at the budget: one compile size, so the
-    encoder attention kernels key on the sequence shapes alone."""
+def test_apply_config_gives_pooling_small_bodies_below_the_budget():
+    """A step of a few short requests pads to a small body, not to the budget."""
     from spyre_inference.platform import TorchSpyrePlatform
 
     vllm_config = _pooling_platform_config(max_num_batched_tokens=512)
     TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
-    assert vllm_config.compilation_config.compile_sizes == [512]
+    assert vllm_config.compilation_config.compile_sizes == [256, 512]
     assert vllm_config.scheduler_config.max_num_batched_tokens == 512
 
 
@@ -276,19 +275,19 @@ def test_apply_config_floors_the_pooling_budget_at_max_model_len():
     vllm_config = _pooling_platform_config(max_model_len=512, max_num_batched_tokens=256)
     TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
     assert vllm_config.scheduler_config.max_num_batched_tokens == 512
-    assert vllm_config.compilation_config.compile_sizes == [512]
+    assert vllm_config.compilation_config.compile_sizes == [256, 512]
 
 
 def test_apply_config_keeps_a_fast_body_when_the_model_is_longer_than_2k():
     """bge-reranker-v2-m3 at 8K. The scheduler can still accept one 8K sequence,
-    but compile sizes include the 2K and 4K bodies so shorter steps do not pad to 8K."""
+    but compile sizes include smaller bodies so shorter steps do not pad to 8K."""
     from spyre_inference.platform import TorchSpyrePlatform
 
     vllm_config = _pooling_platform_config(
         max_model_len=8192, max_num_seqs=4, max_num_batched_tokens=8192
     )
     TorchSpyrePlatform.apply_config_platform_defaults(vllm_config)
-    assert vllm_config.compilation_config.compile_sizes == [2048, 4096, 8192]
+    assert vllm_config.compilation_config.compile_sizes == [256, 512, 1024, 2048, 4096, 8192]
     assert vllm_config.scheduler_config.max_num_batched_tokens == 8192
 
 

@@ -17,10 +17,10 @@
 Body (1D, decoder): sorted ``compile_sizes`` token counts; pad the packed batch to
 the nearest bucket ``>=`` actual ``num_tokens``. Linear / LN compile on ``[T, …]``.
 
-Pooling pads each step to a body of ``R`` rows (see ``encoder_body_budgets``). A model
-whose context fits in 2048 rows has one body, the token budget. A longer model (bge-m3
-at 8K) keeps that 2048-row body for steps that fit it and adds a body per larger
-power of two up to ``max_model_len``, so a short request never pads out to 8192 rows.
+Pooling pads each step to the smallest body of ``R`` rows that holds its tiles (see
+``encoder_body_budgets``): 256, 512 and 1024 rows for a few short requests, then the
+2048-row token budget, and for a longer model (bge-m3 at 8K) a body per larger power of
+two up to ``max_model_len``.
 Each request starts on a 64-row tile boundary of its body (``EncoderRows``): encoder
 attention runs the decoder's kernels over those tiles, and its shapes depend on the
 body alone.
@@ -29,7 +29,7 @@ body alone.
 from __future__ import annotations
 
 import bisect
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 import torch
@@ -50,6 +50,9 @@ ENCODER_SEQ_ALIGNMENT = 64
 # platform reads it from here, so the cap and the tier ladder cannot drift.
 POOLING_FAST_BODY_ROWS = 2048
 
+# Linears and the FFN run on every body row, so a few short requests pad to one of these.
+POOLING_SMALL_BODY_ROWS = (256, 512, 1024)
+
 # The rows of one encoder query tile and of one K/V page. Every request starts on a tile
 # boundary of the body.
 ENCODER_TILE_ROWS = ENCODER_SEQ_ALIGNMENT
@@ -60,7 +63,7 @@ def pooling_default_max_num_seqs() -> int:
     return POOLING_FAST_BODY_ROWS // ENCODER_TILE_ROWS
 
 
-def encoder_tile_rows(query_lens: Sequence[int]) -> int:
+def encoder_tile_rows(query_lens: Iterable[int]) -> int:
     """Body rows ``query_lens`` take with every request starting on a tile boundary."""
     return sum(cdiv(n, ENCODER_TILE_ROWS) for n in query_lens) * ENCODER_TILE_ROWS
 
@@ -249,18 +252,26 @@ def _encoder_lengths(max_model_len: int) -> tuple[int, ...]:
 def encoder_body_budgets(
     max_model_len: int, max_num_batched_tokens: int, max_num_seqs: int
 ) -> tuple[int, ...]:
-    """Body row counts, smallest first.
+    """Body row counts, smallest first: ``POOLING_SMALL_BODY_ROWS`` below the token-budget
+    tiers.
 
     The largest starts as ``encoder_budget_rows`` and is then clamped. A body past
     the aligned model length — 16K rows for an 8K model — is the regression the
     fast body exists to avoid. A short model still packs inside the fast body.
-    When the result is within ``POOLING_FAST_BODY_ROWS`` there is one body, which
-    is what every pooling model at 512 context already runs.
+    When the result is within ``POOLING_FAST_BODY_ROWS`` there is one tier, which
+    is what every pooling model at 512 context runs.
 
     Past that, one body per power of two: vLLM raises ``max_num_batched_tokens`` to the
     model length (8K for bge-m3), and a single 8K body would run every step, short queries
     included, through 8192 rows of linears.
     """
+    tiers = _encoder_budget_tiers(max_model_len, max_num_batched_tokens, max_num_seqs)
+    return tuple(b for b in POOLING_SMALL_BODY_ROWS if b < tiers[0]) + tiers
+
+
+def _encoder_budget_tiers(
+    max_model_len: int, max_num_batched_tokens: int, max_num_seqs: int
+) -> tuple[int, ...]:
     full = encoder_budget_rows(max_model_len, max_num_batched_tokens, max_num_seqs)
     # One max-length sequence already fits in the aligned model length. A body
     # past that (an 8K model asked for 16K tokens) is the regression the fast

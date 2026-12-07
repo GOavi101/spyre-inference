@@ -273,12 +273,17 @@ class TestLongContextBodyTiers:
     documents step up one tier instead of dragging every request to 8K."""
 
     def test_bodies_step_from_the_fast_budget_up_to_max_model_len(self):
-        assert encoder_body_budgets(8192, 8192, 4) == (2048, 4096, 8192)
+        assert encoder_body_budgets(8192, 8192, 4) == (256, 512, 1024, 2048, 4096, 8192)
 
     def test_the_largest_body_stops_at_the_model_length(self):
         """16384 tokens on an 8192 model must not declare a 16K body."""
-        assert encoder_body_budgets(8192, 16384, 4) == (2048, 4096, 8192)
-        assert encoder_body_budgets(512, 8192, 32) == (2048,)
+        assert encoder_body_budgets(8192, 16384, 4) == (256, 512, 1024, 2048, 4096, 8192)
+        assert encoder_body_budgets(512, 8192, 32) == (256, 512, 1024, 2048)
+
+    def test_small_bodies_stop_below_the_smallest_tier(self):
+        """A narrow engine's budget is already small: only smaller bodies are added."""
+        assert encoder_body_budgets(512, 2048, 1) == (256, 512)
+        assert encoder_body_budgets(64, 2048, 1) == (64,)
 
 
 class TestLogitsRowBuckets:
