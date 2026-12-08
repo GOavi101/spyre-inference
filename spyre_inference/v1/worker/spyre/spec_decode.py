@@ -29,9 +29,11 @@ from vllm.forward_context import set_forward_context
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
+from spyre_inference import envs
 from spyre_inference.custom_ops.utils import convert
 from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionMetadataBuilder
+from spyre_inference.v1.spec_decode.adaptive import HostAcceptanceEstimator
 from spyre_inference.v1.worker.model_load import move_model_to_spyre
 from spyre_inference.v1.worker.spyre.attn_groups import split_by_window
 
@@ -67,6 +69,13 @@ class SpyreDFlashSpeculator(DFlashSpeculator):
         super().__init__(vllm_config, device)
         self.spyre_device = spyre_device
         self._context: torch.Tensor | None = None
+        # Upstream's prepare_propose grades the last drafts through acceptance_estimator.step.
+        if envs.SPYRE_ADAPTIVE_VERIFICATION:
+            self.acceptance_estimator = HostAcceptanceEstimator(  # ty: ignore[invalid-assignment]
+                self.max_num_reqs, self.num_speculative_steps
+            )
+            # Upstream leaves these uninitialized; the budget may read them before a draft.
+            self.draft_token_confidence_probs.fill_(1.0)
 
     def load_draft_model(self, target_model: nn.Module, target_attn_layer_names: set[str]):
         model = cast(
@@ -189,19 +198,32 @@ class SpyreDFlashSpeculator(DFlashSpeculator):
         anchors = self.input_buffers.input_ids[:num_tokens_padded:block].to(torch.int64)
         proposals = self.model.propose_block(hidden, anchors)
         self.draft_tokens[:num_reqs] = torch.tensor(proposals[:num_reqs])
+        if isinstance(self.acceptance_estimator, HostAcceptanceEstimator):
+            steps = self.num_speculative_steps
+            self.acceptance_estimator.predict(
+                self.model.last_draft_logits[:num_reqs],
+                self.sample_idx_mapping[: num_reqs * steps : steps].long(),
+                self.temperature,
+                self.draft_token_confidence_probs,
+            )
+
+    def draft_batch_widths(self) -> list[int]:
+        """Every padded batch _DraftBatchPadding serves, largest first."""
+        widths = {padded_draft_reqs(n, self.max_num_reqs) for n in range(1, self.max_num_reqs + 1)}
+        return sorted(widths, reverse=True)
+
+    def run_dummy_draft_batch(self, reqs: int) -> None:
+        """One draft forward and proposal at ``reqs`` padded requests, on the null page."""
+        block = self.num_query_per_req
+        num_tokens = reqs * block
+        attn_layer.publish_null_slots(num_tokens)
+        self.input_buffers.input_ids[:num_tokens] = self.parallel_drafting_token_id
+        self.input_buffers.input_ids[:num_tokens:block] = 0
+        self.input_buffers.positions[:num_tokens] = torch.arange(block).repeat(reqs)
+        self._generate_draft(reqs, num_tokens, None, {}, None)
 
     def warm_draft_batches(self) -> None:
-        """The draft forward and proposal at every padded batch _DraftBatchPadding serves.
-
-        Upstream's warmup dummies only reach the draft at their own request counts.
-        """
-        block = self.num_query_per_req
-        widths = {padded_draft_reqs(n, self.max_num_reqs) for n in range(1, self.max_num_reqs + 1)}
-        for reqs in sorted(widths, reverse=True):
-            num_tokens = reqs * block
-            attn_layer.publish_null_slots(num_tokens)
-            self.input_buffers.input_ids[:num_tokens] = self.parallel_drafting_token_id
-            self.input_buffers.input_ids[:num_tokens:block] = 0
-            self.input_buffers.positions[:num_tokens] = torch.arange(block).repeat(reqs)
-            self._generate_draft(reqs, num_tokens, None, {}, None)
+        """Upstream's warmup dummies only reach the draft at their own request counts."""
+        for reqs in self.draft_batch_widths():
+            self.run_dummy_draft_batch(reqs)
         self.draft_tokens.zero_()

@@ -47,7 +47,13 @@ from spyre_inference.v1.attention.warmup import record_attention_graphs
 from spyre_inference.v1.core.vision_slices import SpyreVisionSliceConnector
 from spyre_inference.v1.pool import select_rows
 from spyre_inference.v1.pool.warmup import warm_pooler_row_widths
+from spyre_inference.v1.spec_decode.adaptive import (
+    HostAcceptanceEstimator,
+    HostAdaptiveVerification,
+    time_ms,
+)
 from spyre_inference.v1.worker.compile_granularity import compile_granularity
+from spyre_inference.v1.worker.spyre.device_shims import spyre_fence
 from spyre_inference.v1.worker.spyre.model_wrapper import (
     _SpyreModelWrapper,
     warm_sample_row_gathers,
@@ -275,6 +281,28 @@ def _set_spyre_compilation_settings(config: VllmConfig):
         torch_inductor_config.freezing = freezing_value
 
 
+def _profile_step_costs(
+    runner: "SpyreModelRunnerV2", speculator: SpyreDFlashSpeculator, sizes: list[int]
+) -> None:
+    """Seed adaptive verification's cost tables from the compiled shapes, timed.
+
+    Verification runs skip attention, as warmup's do; at the short contexts Spyre
+    speculates over, the projections and FFN dominate a step."""
+    manager = cast(HostAdaptiveVerification, runner.adaptive_verification)
+    verify = [
+        (n, time_ms(lambda n=n: _dummy_run(runner, n, skip_attn=True), spyre_fence))
+        for n in sorted(sizes)
+    ]
+    draft = [
+        (reqs, time_ms(lambda r=reqs: speculator.run_dummy_draft_batch(r), spyre_fence))
+        for reqs in sorted(speculator.draft_batch_widths())
+    ]
+    speculator.draft_tokens.zero_()
+    manager.set_cost_curves(draft, verify)
+    cast(HostAcceptanceEstimator, speculator.acceptance_estimator).warmup()
+    logger.info("Adaptive verification step costs (ms): draft %s, verify %s", draft, verify)
+
+
 def run(runner: "SpyreModelRunnerV2") -> None:
     """Execute plan(runner), then record attention and the sampler dummy."""
     allocate_staging_buffers(runner.compilation_config.static_forward_context, runner.spyre_device)
@@ -307,6 +335,8 @@ def run(runner: "SpyreModelRunnerV2") -> None:
                 widest = sample_hidden_states
         if isinstance(runner.speculator, SpyreDFlashSpeculator):
             runner.speculator.warm_draft_batches()
+            if isinstance(runner.adaptive_verification, HostAdaptiveVerification):
+                _profile_step_costs(runner, runner.speculator, [c.num_tokens for c in calls])
         if runner.pooling_runner is not None and not runner.model_config.enforce_eager:
             _warm_encoder_inline_paths(runner, {c.num_tokens for c in calls})
             _warm_encoder_embed_gather(runner, {c.num_tokens for c in calls})

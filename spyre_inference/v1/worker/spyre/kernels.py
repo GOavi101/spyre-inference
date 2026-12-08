@@ -137,6 +137,8 @@ UNSUPPORTED_KERNELS: dict[str, str] = {
     "gpu.spec_decode.rejection_sampler_utils._compute_local_residual_mass_kernel": (
         "rejection_sample_method='block'"
     ),
+    # Upstream's adaptive verification: SPYRE_ADAPTIVE_VERIFICATION replaces the wrappers
+    # that launch these (spec_decode/adaptive.py).
     "gpu.spec_decode.acceptance_estimator._accumulate_kernel": "adaptive draft verification",
     "gpu.spec_decode.acceptance_estimator._refit_kernel": "adaptive draft verification",
     "gpu.spec_decode.acceptance_estimator._local_max_sumexp_kernel": (

@@ -115,6 +115,26 @@ On the V2 runner, upstream's DFlash speculator does the draft bookkeeping, and
 its Triton kernels run through triton-cpu, so V2 speculative decoding is x86-only
 for now ([#1238](https://github.com/torch-spyre/spyre-inference/issues/1238)).
 
+## Adaptive verification
+
+Set `SPYRE_ADAPTIVE_VERIFICATION=1` to verify only the drafts worth their cost. Each
+step ranks every draft slot by its survival probability, the running product of the
+request's per-position acceptance estimates, and admits the best slots up to the budget
+that maximizes expected accepted tokens per millisecond. This follows upstream's
+[adaptive verification](https://docs.vllm.ai/en/latest/features/speculative_decoding/adaptive_verification/),
+whose `enable_adaptive_verification` Spyre rejects because it needs CUDA graphs.
+
+Spyre makes the whole decision on the host. An online logistic model estimates
+acceptance from each draft row's `logit(max q)`, computed from the draft logits the
+drafter already copies to the CPU, and recalibrates every 100 steps against the
+target's verdicts. Each request's admitted count is fixed before the step, so the
+attention metadata sees exact query lengths. Step costs are timed at warmup for every
+compiled token bucket and draft batch; verification is timed without attention, as
+warmup runs it. Because steps pad to compiled buckets, trimming pays off mainly when it
+keeps a step inside a smaller bucket.
+
+The XPress feature reads the drafter's initial logits, not the refined shortlist scores.
+
 ## Validation
 
 ```bash

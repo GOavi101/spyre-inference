@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     SPYRE_BLOCKED_TRANSPOSE: bool = True
     SPYRE_KERNEL_CACHE: bool = False
     SPYRE_LOGITS_CPU_GATHER: bool = False
+    SPYRE_ADAPTIVE_VERIFICATION: bool = False
     SPYRE_MAX_NUM_PARTIAL_PREFILLS: int = 1
     SPYRE_MOE_GATHERED_MAX_TOKENS: int = 8
     SPYRE_MOE_CHUNKS: int | None = None
@@ -115,6 +116,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # shards are gathered on the CPU. Needs OMP_WAIT_POLICY=PASSIVE (spinning OpenMP
     # threads otherwise slow the next step).
     "SPYRE_LOGITS_CPU_GATHER": lambda: os.getenv("SPYRE_LOGITS_CPU_GATHER", "0") == "1",
+    # When "1", DFlash/XPress verifies only the drafts worth their cost: each step admits
+    # the draft slots most likely to be accepted, up to the budget that maximizes expected
+    # accepted tokens per ms under step costs timed at warmup. Upstream's
+    # enable_adaptive_verification needs CUDA graphs; this decides on the host instead.
+    "SPYRE_ADAPTIVE_VERIFICATION": lambda: os.getenv("SPYRE_ADAPTIVE_VERIFICATION", "0") == "1",
     # Maximum number of sequences allowed to prefill in the same batch. "1" (default)
     # serialises prefills, so a batch spends the whole token budget on one prompt
     # instead of topping itself up with a short chunk of the next. Any non-positive

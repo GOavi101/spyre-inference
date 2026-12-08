@@ -28,12 +28,15 @@ from vllm.tasks import SupportedTask
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner, sort_batch_req_ids
+from vllm.v1.worker.gpu.spec_decode.adaptive_verification import get_max_chunk_logits
 
+from spyre_inference import envs
 from spyre_inference.v1.attention.backends.spyre_attn import (
     SpyrePagedKVCache,
     allocate_staging_buffers,
 )
+from spyre_inference.v1.spec_decode.adaptive import HostAdaptiveVerification
 from spyre_inference.v1.spec_decode.config import validate_dflash_config
 from spyre_inference.v1.worker.model_load import rewarm_after_reload
 from spyre_inference.v1.worker.spyre import bucketing, kv_cache, load, warmup
@@ -82,6 +85,16 @@ class SpyreModelRunnerV2(GPUModelRunner):
             kv_cache_allocation_context=kv_cache_allocation_context,
         )
         self.cudagraph_manager = bucketing.SpyreBucketManager.from_runner(self)
+        if envs.SPYRE_ADAPTIVE_VERIFICATION and self.speculator is not None:
+            # Upstream's prepare_inputs drives it through self.adaptive_verification.
+            self.adaptive_verification = HostAdaptiveVerification(  # ty: ignore[invalid-assignment]
+                self.req_states,
+                self.input_buffers.query_start_loc,
+                self.model_state.num_new_sampled_tokens_per_step,
+                get_max_chunk_logits(self.vocab_size),
+                self.decode_query_len,
+                sort_batch_req_ids,
+            )
 
     def reload_weights(self, *args: Any, **kwargs: Any) -> None:
         super().reload_weights(*args, **kwargs)
