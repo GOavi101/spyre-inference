@@ -28,8 +28,11 @@ from vllm.tasks import SupportedTask
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.worker.gpu.model_runner import GPUModelRunner, sort_batch_req_ids
-from vllm.v1.worker.gpu.spec_decode.adaptive_verification import get_max_chunk_logits
+from vllm.v1.worker.gpu.model_runner import (
+    GPUModelRunner,
+    get_max_chunk_logits,
+    sort_batch_req_ids,
+)
 
 from spyre_inference import envs
 from spyre_inference.v1.attention.backends.spyre_attn import (
