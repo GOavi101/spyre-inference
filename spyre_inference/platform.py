@@ -1129,8 +1129,11 @@ class TorchSpyrePlatform(CpuPlatform):
                 "Spyre does not support enable_adaptive_verification, which needs CUDA "
                 "graphs; set SPYRE_ADAPTIVE_VERIFICATION=1 for its host implementation."
             )
-        if envs.environment_variables["SPYRE_ADAPTIVE_VERIFICATION"]() and (
-            spec_config is None or spec_config.method != "dflash"
+        # Without speculation the flag is a no-op, so only another method is rejected.
+        if (
+            envs.environment_variables["SPYRE_ADAPTIVE_VERIFICATION"]()
+            and spec_config is not None
+            and spec_config.method != "dflash"
         ):
             raise ValueError("SPYRE_ADAPTIVE_VERIFICATION=1 requires DFlash/XPress speculation.")
         cls._reject_unsupported_v2_features(vllm_config)
