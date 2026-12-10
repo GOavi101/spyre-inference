@@ -24,7 +24,9 @@ from spyre_inference.v1.spec_decode.adaptive import (
     HostAdaptiveVerification,
     assign_draft_budget,
     build_cost_tables,
+    device_confidence_features,
     draft_confidence_features,
+    inverse_temperature,
 )
 
 
@@ -47,18 +49,45 @@ def test_features_match_a_float64_reference():
     assert got[2] == 40.0
 
 
+@pytest.mark.parametrize("padding", [0, 64])
+def test_device_features_match_the_host_reference(padding):
+    # The compiled Spyre function's math, run on CPU tensors as float16 logits.
+    g = torch.Generator().manual_seed(2)
+    vocab = 300
+    logits = (torch.randn(8, vocab, generator=g) * 4).half()
+    logits[1, :3] = 30.0  # three tokens tied for the max
+    logits[2] = -60000.0
+    logits[2, 7] = 0.0  # one-hot: the rest underflows
+    logits[3, 5] = 30.0  # confident: complement mass below fp32 epsilon of 1
+    temperature = torch.tensor([0.0, 0.7, 1.0, 1.0, 0.0, 2.0, 0.6, 0.6])
+    padded = torch.cat((logits, torch.full((8, padding), 1e4).half()), dim=-1)
+    got = device_confidence_features(padded, inverse_temperature(temperature)[:, None], vocab)
+    want = draft_confidence_features(logits.float(), temperature)
+    torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-3)
+    assert got[2] == 40.0
+    assert 15 < got[3] < 20  # about -log(2.8e-8), not the clamp
+
+
+def test_inverse_temperature_leaves_greedy_rows_unscaled():
+    got = inverse_temperature(torch.tensor([0.0, -1.0, 0.5, 2.0]))
+    torch.testing.assert_close(got, torch.tensor([1.0, 1.0, 2.0, 0.5]))
+
+
+def _features(num_reqs, steps, seed=1):
+    logits = torch.randn(num_reqs * steps, 50, generator=torch.Generator().manual_seed(seed))
+    return draft_confidence_features(logits, torch.ones(num_reqs * steps)).view(num_reqs, steps)
+
+
 def _estimator(num_reqs=4, steps=5):
     est = HostAcceptanceEstimator(num_reqs, steps)
-    logits = torch.randn(num_reqs, steps, 50, generator=torch.Generator().manual_seed(1))
-    est.predict(logits, torch.arange(num_reqs), torch.ones(num_reqs), torch.zeros(num_reqs, steps))
+    est.predict(_features(num_reqs, steps), torch.arange(num_reqs), torch.zeros(num_reqs, steps))
     return est
 
 
 def test_predict_skips_padded_rows():
     est = HostAcceptanceEstimator(4, 3)
     confidence = torch.full((4, 3), 7.0)
-    logits = torch.randn(2, 3, 20)
-    est.predict(logits, torch.tensor([2, -1]), torch.zeros(4), confidence)
+    est.predict(_features(2, 3), torch.tensor([2, -1]), confidence)
     assert (confidence[0] < 1).all() and (confidence[1:] == 7.0).all()
     assert est.predictions[2].ne(0).all() and est.predictions[3].eq(0).all()
 

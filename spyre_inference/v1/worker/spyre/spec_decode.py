@@ -33,7 +33,12 @@ from spyre_inference import envs
 from spyre_inference.custom_ops.utils import convert
 from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionMetadataBuilder
-from spyre_inference.v1.spec_decode.adaptive import HostAcceptanceEstimator
+from spyre_inference.v1.spec_decode.adaptive import (
+    HostAcceptanceEstimator,
+    device_confidence_features,
+    inverse_temperature,
+)
+from spyre_inference.v1.worker import compile_guard
 from spyre_inference.v1.worker.model_load import move_model_to_spyre
 from spyre_inference.v1.worker.spyre.attn_groups import split_by_window
 
@@ -76,6 +81,10 @@ class SpyreDFlashSpeculator(DFlashSpeculator):
             )
             # Upstream leaves these uninitialized; the budget may read them before a draft.
             self.draft_token_confidence_probs.fill_(1.0)
+            self._confidence_features = torch.compile(
+                device_confidence_features, fullgraph=True, dynamic=False
+            )
+            compile_guard.watch(self._confidence_features, "adaptive confidence features")
 
     def load_draft_model(self, target_model: nn.Module, target_attn_layer_names: set[str]):
         model = cast(
@@ -199,13 +208,31 @@ class SpyreDFlashSpeculator(DFlashSpeculator):
         proposals = self.model.propose_block(hidden, anchors)
         self.draft_tokens[:num_reqs] = torch.tensor(proposals[:num_reqs])
         if isinstance(self.acceptance_estimator, HostAcceptanceEstimator):
-            steps = self.num_speculative_steps
-            self.acceptance_estimator.predict(
-                self.model.last_draft_logits[:num_reqs],
-                self.sample_idx_mapping[: num_reqs * steps : steps].long(),
-                self.temperature,
-                self.draft_token_confidence_probs,
-            )
+            self._predict_acceptance(num_reqs)
+
+    def _predict_acceptance(self, num_reqs: int) -> None:
+        """Score the drafts from their logits on Spyre; only one feature per row returns.
+
+        Runs at the padded batch width, so warm_draft_batches compiles every width."""
+        assert isinstance(self.acceptance_estimator, HostAcceptanceEstimator)
+        logits = self.model.last_draft_logits  # [padded reqs, block, padded vocab]
+        padded, block, width = logits.shape
+        steps = self.num_speculative_steps
+        req_state_idx = self.sample_idx_mapping[: num_reqs * steps : steps].long()
+        temperature = torch.ones(padded)
+        valid = req_state_idx >= 0
+        temperature[:num_reqs][valid] = self.temperature[req_state_idx[valid]]
+        inv_temperature = inverse_temperature(temperature).repeat_interleave(block)[:, None]
+        features = self._confidence_features(
+            logits.view(padded * block, width),
+            convert(inv_temperature, self.spyre_device),
+            self.model.config.vocab_size,
+        )
+        # Row 0 of each block scores the anchor, which is not a draft.
+        features = features.to("cpu").view(padded, block)[:num_reqs, 1:]
+        self.acceptance_estimator.predict(
+            features, req_state_idx, self.draft_token_confidence_probs
+        )
 
     def draft_batch_widths(self) -> list[int]:
         """Every padded batch _DraftBatchPadding serves, largest first."""

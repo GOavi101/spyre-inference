@@ -125,9 +125,9 @@ that maximizes expected accepted tokens per millisecond. This follows upstream's
 whose `enable_adaptive_verification` Spyre rejects because it needs CUDA graphs.
 
 Spyre makes the whole decision on the host. An online logistic model estimates
-acceptance from each draft row's `logit(max q)`, computed from the draft logits the
-drafter already copies to the CPU, and recalibrates every 100 steps against the
-target's verdicts. Each request's admitted count is fixed before the step, so the
+acceptance from each draft row's `logit(max q)`, and recalibrates every 100 steps
+against the target's verdicts. The feature is computed on Spyre in FP32 from the draft
+logits, so only one value per row returns to the CPU. Each request's admitted count is fixed before the step, so the
 attention metadata sees exact query lengths. Step costs are timed at warmup for every
 compiled token bucket and draft batch; verification is timed without attention, as
 warmup runs it. Because steps pad to compiled buckets, trimming pays off mainly when it

@@ -172,9 +172,9 @@ class SpyreDFlashQwen3ForCausalLM(DFlashQwen3ForCausalLM):
         batch = anchor_ids.numel()
         hidden_blocks = hidden_states.view(batch, -1, hidden_states.shape[-1])
         base = self.compute_device_logits(hidden_states).view(batch, hidden_blocks.shape[1], -1)
+        # Spyre adaptive verification scores each draft block from these, on Spyre.
+        self.last_draft_logits = base
         host_base = self._copy_logits_to_cpu(base)[:, 1:, : self.config.vocab_size]
-        # Spyre adaptive verification scores each draft block from these.
-        self.last_draft_logits = host_base
         draft = self._argmax_on_cpu(host_base)
         if self.xpress_head is None or not self.xpress_num_passes:
             return draft.tolist()

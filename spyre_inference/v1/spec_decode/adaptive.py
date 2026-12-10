@@ -56,10 +56,37 @@ def draft_confidence_features(logits: torch.Tensor, temperature: torch.Tensor) -
     row_max = scaled.amax(dim=-1, keepdim=True)
     is_max = scaled == row_max
     excl = torch.where(is_max, 0.0, torch.exp(scaled - row_max)).sum(dim=-1)
-    excl = excl + is_max.sum(dim=-1).to(torch.float32) - 1.0
+    # Add the other tied maxima as (count - 1): adding count first rounds a small excl away.
+    excl = excl + (is_max.sum(dim=-1).to(torch.float32) - 1.0)
     # An all -inf row holds no tokens: upstream contributes no mass, giving +inf, clamped.
     excl = torch.where(row_max.squeeze(-1) > float("-inf"), excl, torch.zeros_like(excl))
     return (-torch.log(excl)).clamp(-_MAX_LOG_ODDS, _MAX_LOG_ODDS)
+
+
+def device_confidence_features(
+    logits: torch.Tensor, inv_temperature: torch.Tensor, vocab_size: int
+) -> torch.Tensor:
+    """draft_confidence_features for Spyre, compiled: ``logits`` [rows, padded vocab] in
+    float16, ``inv_temperature`` [rows, 1] in float32 (1 for greedy rows).
+
+    Upcasts before exp so the excluded sum keeps float32 accuracy. A row whose other
+    tokens all underflow is floored rather than sent through log(0); either way it
+    clamps to the maximum log-odds.
+    """
+    if logits.shape[-1] != vocab_size:
+        logits = logits[:, :vocab_size]
+    scaled = logits.float() * inv_temperature
+    row_max = torch.amax(scaled, dim=-1, keepdim=True)
+    is_max = scaled == row_max
+    excl = torch.where(is_max, 0.0, torch.exp(scaled - row_max)).sum(dim=-1)
+    excl = excl + (torch.where(is_max, 1.0, 0.0).sum(dim=-1) - 1.0)
+    return (-torch.log(excl.clamp(min=1e-30))).clamp(-_MAX_LOG_ODDS, _MAX_LOG_ODDS)
+
+
+def inverse_temperature(temperature: torch.Tensor) -> torch.Tensor:
+    """Per-row 1/T, with greedy rows (T <= 0) left unscaled."""
+    temperature = temperature.to(torch.float32)
+    return torch.where(temperature > 0, 1.0 / temperature.clamp(min=1e-6), 1.0)
 
 
 class HostAcceptanceEstimator:
@@ -88,26 +115,22 @@ class HostAcceptanceEstimator:
 
     def predict(
         self,
-        logits: torch.Tensor,
+        features: torch.Tensor,
         req_state_idx: torch.Tensor,
-        temperature: torch.Tensor,
         confidence_probs: torch.Tensor,
     ) -> None:
-        """Score one draft block: ``logits`` is [num_reqs, num_steps, vocab] on the host.
+        """Score one draft block from its [num_reqs, num_steps] confidence features.
 
         Writes features and predictions by request state, and the confidences the
         verification budget reads by batch position, as _predict_kernel does with a
         per-token step.
         """
-        num_reqs, num_steps, vocab = logits.shape
+        num_reqs, num_steps = features.shape
         assert num_steps == self.num_speculative_steps
         # Warmup's dummy drafts carry -1, like upstream's padded rows; skip them.
         valid = req_state_idx >= 0
         req_state_idx = req_state_idx[valid]
-        temp = temperature[req_state_idx].repeat_interleave(num_steps)
-        feature = draft_confidence_features(logits[valid].reshape(-1, vocab), temp).view(
-            -1, num_steps
-        )
+        feature = features[valid].to(torch.float32)
         prob = torch.sigmoid(self.slope * feature + self.intercepts)
         self.features[req_state_idx] = feature
         self.predictions[req_state_idx] = prob
