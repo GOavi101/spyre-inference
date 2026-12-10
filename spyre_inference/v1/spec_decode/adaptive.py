@@ -28,6 +28,9 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -171,6 +174,12 @@ class HostAcceptanceEstimator:
         step_bias = (g1_k - b_k * step_w) / c_k
         step_bias = step_bias * n / (n + self.DAMPING_OBSERVATIONS)
         self.intercepts += torch.nan_to_num(step_bias, nan=0.0)
+        logger.debug(
+            "Adaptive verification refit on %d observations: slope %.3f, intercepts %s",
+            int(total_n),
+            self.slope.item(),
+            [round(v, 2) for v in self.intercepts.tolist()],
+        )
         self._clear_round()
 
 
@@ -335,7 +344,11 @@ class HostAdaptiveVerification:
         draft_cost, verify_cost = self.cost_tables
         base = int(num_non_draft_tokens.sum())
         costs = draft_cost[len(slots)] + verify_cost[base : base + max_budget + 1]
-        return int(np.argmax(expected / costs))
+        # Steps pad to compiled buckets, so drafts that fit the bucket are free and ties
+        # are common: take the largest best budget. Upstream's argmax takes the smallest,
+        # which, once survival underflows, admits nothing and so never observes again.
+        ratio = expected / costs
+        return int(np.flatnonzero(ratio >= ratio.max())[-1])
 
     def get_num_tokens(
         self, num_tokens_per_req: dict[str, int], draft_tokens: dict[str, list[int]]

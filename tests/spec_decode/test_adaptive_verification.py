@@ -192,3 +192,17 @@ def test_budget_stops_at_a_bucket_edge_and_favors_confident_requests():
     assert lengths["p"] == 20 and lengths["b"] == 1
     assert lengths["a"] + lengths["c"] == 2 + 9
     assert sum(lengths.values()) == 32
+
+
+@pytest.mark.parametrize("confidence", [0.5, 1e-30, 0.0])
+def test_flat_costs_admit_every_draft_that_fits_the_bucket(confidence):
+    # A lone decode whose drafts fit the same bucket as the bare token (bs1 at warmup's
+    # 1/16/64 sizes): even with no hope of acceptance, verifying them costs nothing.
+    costs = ([(1, 5.0)], [(1, 117.0), (16, 116.0), (64, 125.0)])
+    manager = _manager(costs, steps=15, max_reqs=1)
+    manager.req_states.req_id_to_index = {"a": 0}
+    manager.record_confidences(
+        torch.full((1, 15), confidence), NS(num_reqs=1, idx_mapping_np=np.array([0]))
+    )
+    assert manager.get_num_tokens({"a": 16}, {"a": [1] * 15}) == 16
+    np.testing.assert_array_equal(manager._admitted, [15])
