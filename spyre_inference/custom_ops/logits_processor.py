@@ -66,8 +66,8 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
                 # All padding: ids past every real one, so -inf ties never pick them.
                 return torch.full((rows,), float("-inf")), torch.zeros(rows, dtype=torch.int64)
             logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
-            values, ids = self._shard_max(logits, num_real)
-            return convert(values, device="cpu"), convert(ids, device="cpu")
+            packed = convert(self._shard_max(logits, num_real), device="cpu")
+            return packed[:, 0], packed[:, 1].to(torch.int64)
 
         packed = device_greedy.pack_shard(local, start, rows)
         tp = get_tp_group()
@@ -76,8 +76,8 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         return device_greedy.combine_shards(gathered, rows)
 
     @maybe_compile
-    def _shard_max(self, logits: torch.Tensor, num_real: int) -> tuple[torch.Tensor, torch.Tensor]:
-        return device_greedy.shard_max(logits, num_real)
+    def _shard_max(self, logits: torch.Tensor, num_real: int) -> torch.Tensor:
+        return device_greedy.shard_max_packed(logits, num_real)
 
     def _apply_head(self, lm_head, hidden_states, embedding_bias=None):
         """Project through the lm_head, then D2H the logits on the single-card path.

@@ -178,7 +178,8 @@ def _tp_ids(logits: torch.Tensor, tp: int, failed_rank: int | None = None) -> to
                 raise RuntimeError("DL16_TO_FP32")
             if num_real <= 0:
                 return torch.full((rows,), float("-inf")), torch.zeros(rows, dtype=torch.int64)
-            return dg.shard_max(shard, num_real)
+            packed = dg.shard_max_packed(shard, num_real)
+            return packed[:, 0], packed[:, 1].to(torch.int64)
 
         gathered.append(dg.pack_shard(local, start, rows))
     return dg.combine_shards(gathered, rows)
@@ -279,3 +280,14 @@ def test_sampling_context_restores() -> None:
     with dg.activated():
         assert dg.sampling_active()
     assert not dg.sampling_active()
+
+
+def test_packed_shard_max_is_exact() -> None:
+    """One copy per rank: fp16 values and ids up to a 262k vocab survive float32 exactly."""
+    logits = torch.randn(3, 262144).half()
+    logits[0, 262143] = 60000
+    values, ids = dg.shard_max(logits, 262144)
+    packed = dg.shard_max_packed(logits, 262144)
+    assert packed.dtype == torch.float32 and packed.shape == (3, 2)
+    assert torch.equal(packed[:, 0], values.float())
+    assert torch.equal(packed[:, 1].to(torch.int64), ids)

@@ -198,6 +198,14 @@ def shard_max(logits: torch.Tensor, num_real: int) -> tuple[torch.Tensor, torch.
     return values, ids
 
 
+def shard_max_packed(logits: torch.Tensor, num_real: int) -> torch.Tensor:
+    """``shard_max`` as one ``[B, 2]`` float32 tensor (value, index), so a rank copies a
+    single tensor to the host per step. float32 holds fp16 values and ids below 2**24
+    exactly."""
+    values, ids = shard_max(logits, num_real)
+    return torch.stack([values.to(torch.float32), ids.to(torch.float32)], dim=-1)
+
+
 def pack_shard(
     local: Callable[[], tuple[torch.Tensor, torch.Tensor]], start: int, rows: int
 ) -> torch.Tensor:

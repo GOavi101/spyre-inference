@@ -654,7 +654,7 @@ def _tp_greedy_worker(rank: int, world_size: int, port: int, logits: torch.Tenso
         ),
         quant_method=SimpleNamespace(apply=lambda layer, x, bias=None: shard),
     )
-    processor = SimpleNamespace(head_dtype=None, _shard_max=device_greedy.shard_max)
+    processor = SimpleNamespace(head_dtype=None, _shard_max=device_greedy.shard_max_packed)
     hidden = torch.zeros(logits.shape[0], 8, dtype=torch.float16)
 
     ids = SpyreLogitsProcessor._tp_greedy_ids(processor, lm_head, hidden, None)
