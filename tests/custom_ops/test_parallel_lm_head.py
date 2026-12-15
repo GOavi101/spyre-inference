@@ -625,6 +625,7 @@ def test_cpu_all_gather_logits_concatenates_the_vocab_shards_in_rank_order():
 
 
 def _tp_greedy_worker(rank: int, world_size: int, port: int, logits: torch.Tensor, vocab: int):
+    import functools
     from types import SimpleNamespace
 
     import torch.distributed as dist
@@ -632,7 +633,6 @@ def _tp_greedy_worker(rank: int, world_size: int, port: int, logits: torch.Tenso
     from vllm.distributed.parallel_state import GroupCoordinator
 
     from spyre_inference.custom_ops.logits_processor import SpyreLogitsProcessor
-    from spyre_inference.v1.sample import device_greedy
 
     dist.init_process_group(
         "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world_size
@@ -654,7 +654,11 @@ def _tp_greedy_worker(rank: int, world_size: int, port: int, logits: torch.Tenso
         ),
         quant_method=SimpleNamespace(apply=lambda layer, x, bias=None: shard),
     )
-    processor = SimpleNamespace(head_dtype=None, _shard_max=device_greedy.shard_max_packed)
+    processor = SimpleNamespace(head_dtype=None)
+    # The compiled helper's eager body, bound to the stand-in processor.
+    processor._head_shard_max = functools.partial(
+        SpyreLogitsProcessor._head_shard_max.__wrapped__, processor
+    )
     hidden = torch.zeros(logits.shape[0], 8, dtype=torch.float16)
 
     ids = SpyreLogitsProcessor._tp_greedy_ids(processor, lm_head, hidden, None)

@@ -45,12 +45,16 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
             promote_tied_lm_head(lm_head)
             if lm_head.tp_size > 1:
                 return self._tp_greedy_ids(lm_head, hidden_states, embedding_bias)
-            logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
-            return convert(self._greedy_argmax(logits), device="cpu")
+            ids = self._head_greedy_ids(lm_head, hidden_states, embedding_bias)
+            return convert(ids, device="cpu")
         return super().forward(lm_head, hidden_states, embedding_bias, skip_gather)
 
     @maybe_compile
-    def _greedy_argmax(self, logits: torch.Tensor) -> torch.Tensor:
+    def _head_greedy_ids(self, lm_head, hidden_states, embedding_bias) -> torch.Tensor:
+        """The lm_head projection and the argmax as one graph: one launch per step, and
+        the ``[B, V]`` logits never leave the graph. The head's own ``@maybe_compile``
+        inlines here, as it does under any enclosing graph."""
+        logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
         return device_greedy.greedy_token_ids(logits, self.org_vocab_size)
 
     def _tp_greedy_ids(self, lm_head, hidden_states, embedding_bias) -> torch.Tensor:
@@ -65,8 +69,8 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
             if num_real <= 0:
                 # All padding: ids past every real one, so -inf ties never pick them.
                 return torch.full((rows,), float("-inf")), torch.zeros(rows, dtype=torch.int64)
-            logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
-            packed = convert(self._shard_max(logits, num_real), device="cpu")
+            packed = self._head_shard_max(lm_head, hidden_states, embedding_bias, num_real)
+            packed = convert(packed, device="cpu")
             return packed[:, 0], packed[:, 1].to(torch.int64)
 
         packed = device_greedy.pack_shard(local, start, rows)
@@ -76,7 +80,11 @@ class SpyreLogitsProcessor(CompileOutermost, LogitsProcessor):
         return device_greedy.combine_shards(gathered, rows)
 
     @maybe_compile
-    def _shard_max(self, logits: torch.Tensor, num_real: int) -> torch.Tensor:
+    def _head_shard_max(
+        self, lm_head, hidden_states, embedding_bias, num_real: int
+    ) -> torch.Tensor:
+        """This rank's lm_head shard and its max as one graph, as ``_head_greedy_ids``."""
+        logits = LogitsProcessor._apply_head(self, lm_head, hidden_states, embedding_bias)
         return device_greedy.shard_max_packed(logits, num_real)
 
     def _apply_head(self, lm_head, hidden_states, embedding_bias=None):
