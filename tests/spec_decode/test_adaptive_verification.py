@@ -25,6 +25,7 @@ from spyre_inference.v1.spec_decode.adaptive import (
     assign_draft_budget,
     build_cost_tables,
     device_confidence_features,
+    device_draft_acceptance,
     draft_confidence_features,
     inverse_temperature,
 )
@@ -66,6 +67,40 @@ def test_device_features_match_the_host_reference(padding):
     torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-3)
     assert got[2] == 40.0
     assert 15 < got[3] < 20  # about -log(2.8e-8), not the clamp
+
+
+def test_device_acceptance_matches_the_host_prediction():
+    # Spyre's fused function, run on CPU tensors: same features and predictions as the
+    # host path, with the estimator's coefficients laid out per draft row.
+    steps, reqs = 4, 3
+    est = HostAcceptanceEstimator(reqs, steps)
+    est.slope.fill_(0.8)
+    est.intercepts.copy_(torch.tensor([0.5, 0.1, -0.3, -0.9]))
+    block = steps + 1
+    logits = (torch.randn(reqs * block, 300, generator=torch.Generator().manual_seed(3)) * 4).half()
+    inv_temp = torch.ones(reqs * block, 1)
+    slope, intercept = est.row_coefficients(reqs, block)
+    scored = device_draft_acceptance(logits, inv_temp, slope, intercept, 300)
+    features, probs = scored.view(2, reqs, block)[:, :, 1:]
+
+    want_features = draft_confidence_features(logits.float(), torch.zeros(reqs * block))
+    torch.testing.assert_close(features, want_features.view(reqs, block)[:, 1:])
+    host = torch.zeros(reqs, steps)
+    est.predict(features, torch.arange(reqs), host)
+    on_card = torch.zeros(reqs, steps)
+    est.predict(features, torch.arange(reqs), on_card, probs)
+    torch.testing.assert_close(on_card, host)
+
+
+def test_row_coefficients_track_refits():
+    est = _estimator(num_reqs=2, steps=3)
+    slope, intercept = est.row_coefficients(2, 4)
+    assert slope.tolist() == [0.0, 0.5, 0.5, 0.5] * 2
+    torch.testing.assert_close(intercept, torch.tensor([0.0, -0.2, -0.2, -0.2] * 2))
+    version = est.version
+    for _ in range(est.REFIT_INTERVAL):
+        est.step(torch.arange(2), torch.full((2,), 4), torch.zeros(2))
+    assert est.version == version + 1
 
 
 def test_inverse_temperature_leaves_greedy_rows_unscaled():

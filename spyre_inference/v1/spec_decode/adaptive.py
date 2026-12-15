@@ -83,6 +83,22 @@ def device_confidence_features(
     return (-torch.log(excl.clamp(min=1e-30))).clamp(-_MAX_LOG_ODDS, _MAX_LOG_ODDS)
 
 
+def device_draft_acceptance(
+    logits: torch.Tensor,
+    inv_temperature: torch.Tensor,
+    row_slope: torch.Tensor,
+    row_intercept: torch.Tensor,
+    vocab_size: int,
+) -> torch.Tensor:
+    """Feature and predicted acceptance per draft row, compiled for Spyre: [2, rows].
+
+    ``row_slope`` and ``row_intercept`` are [rows] float32, the estimator's coefficients
+    laid out by row (HostAcceptanceEstimator.row_coefficients).
+    """
+    feature = device_confidence_features(logits, inv_temperature, vocab_size)
+    return torch.stack((feature, torch.sigmoid(row_slope * feature + row_intercept)))
+
+
 def inverse_temperature(temperature: torch.Tensor) -> torch.Tensor:
     """Per-row 1/T, with greedy rows (T <= 0) left unscaled."""
     temperature = temperature.to(torch.float32)
@@ -104,6 +120,8 @@ class HostAcceptanceEstimator:
     def __init__(self, max_num_reqs: int, num_speculative_steps: int) -> None:
         self.num_speculative_steps = num_speculative_steps
         self._steps_since_refit = 0
+        # Bumped by each refit, so copies of the coefficients on Spyre know to refresh.
+        self.version = 0
         self.slope = torch.full((1,), _INIT_SLOPE, dtype=torch.float32)
         self.intercepts = torch.full((num_speculative_steps,), _INIT_BIAS, dtype=torch.float32)
         self.features = torch.zeros(max_num_reqs, num_speculative_steps, dtype=torch.float32)
@@ -118,8 +136,10 @@ class HostAcceptanceEstimator:
         features: torch.Tensor,
         req_state_idx: torch.Tensor,
         confidence_probs: torch.Tensor,
+        probs: torch.Tensor | None = None,
     ) -> None:
-        """Score one draft block from its [num_reqs, num_steps] confidence features.
+        """Score one draft block from its [num_reqs, num_steps] confidence features, or
+        take ``probs`` already predicted from them on Spyre.
 
         Writes features and predictions by request state, and the confidences the
         verification budget reads by batch position, as _predict_kernel does with a
@@ -131,7 +151,10 @@ class HostAcceptanceEstimator:
         valid = req_state_idx >= 0
         req_state_idx = req_state_idx[valid]
         feature = features[valid].to(torch.float32)
-        prob = torch.sigmoid(self.slope * feature + self.intercepts)
+        if probs is None:
+            prob = torch.sigmoid(self.slope * feature + self.intercepts)
+        else:
+            prob = probs[valid].to(torch.float32)
         self.features[req_state_idx] = feature
         self.predictions[req_state_idx] = prob
         confidence_probs[:num_reqs][valid] = prob
@@ -176,6 +199,15 @@ class HostAcceptanceEstimator:
         self.grad.zero_()
         self.counts.zero_()
 
+    def row_coefficients(self, num_reqs: int, block: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Slope and intercept per draft row of a [num_reqs, block] block, row 0 of each
+        block being the anchor (no draft; zeros)."""
+        assert block == self.num_speculative_steps + 1
+        zero = torch.zeros(1)
+        slope = torch.cat((zero, self.slope.expand(self.num_speculative_steps))).repeat(num_reqs)
+        intercept = torch.cat((zero, self.intercepts)).repeat(num_reqs)
+        return slope, intercept
+
     def _refit(self) -> None:
         """_refit_kernel: one damped Newton step on the arrowhead system
         (X^T W X + l2 I) d = X^T (Y - P) for the shared slope and per-position intercepts."""
@@ -203,6 +235,7 @@ class HostAcceptanceEstimator:
             self.slope.item(),
             [round(v, 2) for v in self.intercepts.tolist()],
         )
+        self.version += 1
         self._clear_round()
 
 
