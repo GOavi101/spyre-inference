@@ -175,7 +175,8 @@ recording verdicts and refitting stay on the host. Each request's admitted count
 attention metadata sees exact query lengths. Step costs are timed at warmup for every
 compiled token bucket and draft batch; verification is timed without attention, as
 warmup runs it. Because steps pad to compiled buckets, trimming pays off mainly when it
-keeps a step inside a smaller bucket.
+keeps a step inside a smaller bucket. Under tensor parallelism every rank times its own
+costs, so rank 0's admissions are broadcast and every rank runs the same step.
 
 The XPress feature reads the drafter's initial logits, not the refined shortlist scores.
 

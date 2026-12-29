@@ -24,7 +24,7 @@ budget and every length is exact; step costs come from timed warmup runs.
 from collections.abc import Callable, Sequence
 from statistics import median
 from time import perf_counter
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -222,13 +222,14 @@ class HostAcceptanceEstimator:
         step_w = (g0 - (b_k * g1_k / c_k).sum()) / (a - (b_k * b_k / c_k).sum())
         total_n = n.sum()
         step_w = step_w * total_n / (total_n + self.DAMPING_OBSERVATIONS)
-        if torch.isnan(step_w) or w + step_w < 0:
+        # Non-finite steps, not only NaN: w + inf >= 0 would pass a NaN check alone.
+        if not torch.isfinite(step_w) or w + step_w < 0:
             step_w = torch.zeros_like(step_w)
         self.slope[0] = w + step_w
 
         step_bias = (g1_k - b_k * step_w) / c_k
         step_bias = step_bias * n / (n + self.DAMPING_OBSERVATIONS)
-        self.intercepts += torch.nan_to_num(step_bias, nan=0.0)
+        self.intercepts += torch.where(torch.isfinite(step_bias), step_bias, 0.0)
         logger.debug(
             "Adaptive verification refit on %d observations: slope %.3f, intercepts %s",
             int(total_n),
@@ -335,6 +336,7 @@ class HostAdaptiveVerification:
         max_total_logits: int,
         decode_query_len: int,
         sort_batch_req_ids: Callable[[dict[str, int], dict[str, list[int]], int], list[str]],
+        tp_group: Any = None,
     ) -> None:
         self.req_states = req_states
         self.query_start_loc = query_start_loc
@@ -343,6 +345,10 @@ class HostAdaptiveVerification:
         self._max_total_logits = max_total_logits
         self._decode_query_len = decode_query_len
         self._sort_batch_req_ids = sort_batch_req_ids
+        # Under tensor parallelism, the group whose rank 0 decides the admissions for every
+        # rank: each rank times its own cost tables, so ranks could otherwise pick different
+        # step sizes (upstream broadcasts its budget and capacities the same way).
+        self._tp_group = tp_group
         # Latest per-slot acceptance estimates, by request state. New requests start at
         # 1.0 (no evidence yet), as upstream's do.
         self.confidences = np.ones(
@@ -423,9 +429,12 @@ class HostAdaptiveVerification:
         )
         num_non_draft_tokens = scheduled_tokens - scheduled_drafts
         budget = self.choose_draft_budget(slots, scheduled_drafts, num_non_draft_tokens)
+        admitted = assign_draft_budget(self.confidences[slots], scheduled_drafts, budget)
+        if self._tp_group is not None:
+            admitted = self._tp_group.broadcast_object(admitted, src=0)
         self._scheduled = scheduled_drafts
-        self._admitted = assign_draft_budget(self.confidences[slots], scheduled_drafts, budget)
-        return int(num_non_draft_tokens.sum()) + budget
+        self._admitted = admitted
+        return int(num_non_draft_tokens.sum()) + int(admitted.sum())
 
     def compact_batch(
         self,

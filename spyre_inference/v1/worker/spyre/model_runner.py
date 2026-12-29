@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
+from vllm.distributed import get_tp_group
 from vllm.tasks import SupportedTask
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -105,6 +106,7 @@ class SpyreModelRunnerV2(GPUModelRunner):
                 get_max_chunk_logits(self.vocab_size),
                 self.decode_query_len,
                 sort_batch_req_ids,
+                get_tp_group() if self.parallel_config.tensor_parallel_size > 1 else None,
             )
 
     def reload_weights(self, *args: Any, **kwargs: Any) -> None:

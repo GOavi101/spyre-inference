@@ -162,6 +162,21 @@ def test_refit_moves_intercepts_toward_the_outcomes(accept):
     assert est.counts.sum() == 0  # the round was cleared
 
 
+def test_refit_ignores_non_finite_steps():
+    # An infinite gradient would pass a NaN-only check (w + inf >= 0) and, through
+    # nan_to_num, push an intercept to the float32 maximum; upstream masks both.
+    est = _estimator()
+    slope, intercepts = est.slope.clone(), est.intercepts.clone()
+    est.counts.fill_(10.0)
+    est.info[:, 2] = 1.0
+    est.grad[0, 0] = float("inf")
+    est.grad[1, 1] = float("inf")
+    est._refit()
+    torch.testing.assert_close(est.slope, slope)
+    assert est.intercepts[1] == intercepts[1]
+    assert torch.isfinite(est.intercepts).all()
+
+
 def _ranked(confidences, scheduled, budget):
     survival = np.cumprod(confidences.astype(np.float32), axis=1, dtype=np.float32)
     slots = [
@@ -195,7 +210,7 @@ def test_cost_tables_are_step_functions_of_the_padded_size():
     assert verify[80] == pytest.approx(30.0 + 16 * 20.0 / 48)
 
 
-def _manager(cost_tables=None, steps=7, max_reqs=4):
+def _manager(cost_tables=None, steps=7, max_reqs=4, tp_group=None):
     req_states = NS(
         num_speculative_steps=steps,
         max_num_reqs=max_reqs,
@@ -211,6 +226,7 @@ def _manager(cost_tables=None, steps=7, max_reqs=4):
         max_total_logits=10_000,
         decode_query_len=steps + 1,
         sort_batch_req_ids=sort_batch_req_ids,
+        tp_group=tp_group,
     )
     if cost_tables is not None:
         manager.set_cost_curves(*cost_tables)
@@ -270,3 +286,28 @@ def test_flat_costs_admit_every_draft_that_fits_the_bucket(confidence):
     )
     assert manager.get_num_tokens({"a": 16}, {"a": [1] * 15}) == 16
     np.testing.assert_array_equal(manager._admitted, [15])
+
+
+class _RankZero:
+    """A TP group whose rank 0 decided ``decision``; records what this rank offered."""
+
+    def __init__(self, decision):
+        self.decision = np.asarray(decision, dtype=np.int32)
+        self.offered = []
+
+    def broadcast_object(self, obj, src):
+        assert src == 0
+        self.offered.append(obj)
+        return self.decision
+
+
+def test_every_tp_rank_takes_rank_zeros_admission():
+    # This rank's costs admit 9 drafts (the bucket-edge case above); rank 0's tables
+    # admitted a different split, which every rank must run so their steps line up.
+    costs = ([(1, 1.0), (4, 1.0)], [(32, 10.0), (64, 20.0), (256, 80.0)])
+    confidences = np.array([[0.95] * 7, [0.3] * 7, [0.95] * 7])
+    group = _RankZero([7, 7, 3, 0])  # sorted order: a, b, c, then the prefill p
+    lengths, num_drafts = _step(_manager(costs, tp_group=group), confidences)
+    assert group.offered[0].sum() == 9
+    assert num_drafts == 17
+    assert lengths == {"a": 8, "b": 8, "c": 4, "p": 20}
