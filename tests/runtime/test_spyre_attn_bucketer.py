@@ -14,6 +14,7 @@
 
 """Unit tests for SpyreAttnBucketer. No hardware required."""
 
+import logging
 from dataclasses import FrozenInstanceError
 from unittest.mock import MagicMock
 
@@ -42,8 +43,14 @@ def make_config(
     block_size=BLOCK_SIZE,
     max_num_seqs=8,
     runner_type="generate",
+    num_speculative_tokens=None,
 ):
     config = MagicMock()
+    if num_speculative_tokens is None:
+        config.speculative_config = None
+    else:
+        config.speculative_config.num_speculative_tokens = num_speculative_tokens
+        config.speculative_config.max_num_new_slots_for_drafting = 0
     config.cache_config.block_size = block_size
     config.model_config.max_model_len = max_model_len
     config.model_config.runner_type = runner_type
@@ -69,6 +76,27 @@ class TestBuckets:
     def test_query_buckets_lead_with_decode_case(self, bucketer):
         assert bucketer.query_buckets[0] == 1
         assert bucketer.query_buckets == [1, 512]
+
+    @pytest.mark.parametrize("k", [1, 3, 7])
+    def test_speculative_verification_width_gets_its_own_query_bucket(self, k):
+        b = SpyreAttnBucketer(make_config(num_speculative_tokens=k))
+        assert b.query_buckets == [1, 1 + k, 512]
+        for query_len in range(2, k + 2):
+            assert b.find_query_bucket(query_len) == 1 + k
+
+    def test_speculative_width_beyond_the_prefill_cap_is_clamped(self):
+        b = SpyreAttnBucketer(make_config(max_num_batched_tokens=4, num_speculative_tokens=7))
+        assert b.query_buckets == [1, 4]
+
+    def test_speculative_width_equal_to_the_step_adds_no_bucket(self):
+        b = SpyreAttnBucketer(make_config(num_speculative_tokens=511))
+        assert b.query_buckets == [1, 512]
+
+    def test_env_override_wins_over_the_speculative_default(self, monkeypatch):
+        monkeypatch.setenv("SPYRE_ATTN_QUERY_BUCKETS", "1,512")
+        envs.clear_env_cache()
+        b = SpyreAttnBucketer(make_config(num_speculative_tokens=3))
+        assert b.query_buckets == [1, 512]
 
     def test_query_buckets_are_multiples_of_the_step(self):
         b = SpyreAttnBucketer(make_config(max_num_batched_tokens=2048))
@@ -230,18 +258,12 @@ class TestVariants:
         assert SpyreAttnBucketer(make_config(max_num_seqs=6)).num_seqs_buckets == [1, 2, 4, 6]
 
     @pytest.mark.parametrize("max_num_seqs", [1, 2, 3])
-    def test_num_seqs_buckets_cover_small_batches(self, max_num_seqs, monkeypatch):
+    def test_num_seqs_buckets_cover_small_batches(self, max_num_seqs):
         """Small batches dispatch to the batched kernel too, so each has a bucket."""
         b = SpyreAttnBucketer(make_config(max_num_seqs=max_num_seqs))
         assert b.num_seqs_buckets == list(range(1, max_num_seqs + 1))
         assert b.batched_decode_variants()
         assert b.find_sequence_bucket(max_num_seqs) == max_num_seqs
-
-        monkeypatch.setenv("SPYRE_ATTN_NUM_SEQS_BUCKETS", str(max_num_seqs))
-        envs.clear_env_cache()
-        assert SpyreAttnBucketer(make_config(max_num_seqs=max_num_seqs)).num_seqs_buckets == [
-            max_num_seqs
-        ]
 
 
 class TestEnvOverride:
@@ -296,6 +318,13 @@ class TestEnvOverride:
     def test_parse_buckets_empty_is_none(self):
         assert _parse_buckets("") is None
         assert _parse_buckets(None) is None
+
+    def test_removed_num_seqs_override_warns_and_is_ignored(self, monkeypatch, caplog):
+        monkeypatch.setenv("SPYRE_ATTN_NUM_SEQS_BUCKETS", "1,3")
+        with caplog.at_level(logging.WARNING, logger="spyre_inference"):
+            b = SpyreAttnBucketer(make_config(max_num_seqs=8))
+        assert b.num_seqs_buckets == [1, 2, 4, 8]
+        assert any("SPYRE_ATTN_NUM_SEQS_BUCKETS" in r.getMessage() for r in caplog.records)
 
 
 class TestBatchedDecodeVariants:
